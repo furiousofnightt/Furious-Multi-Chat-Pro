@@ -18,9 +18,10 @@ py run.py
 ├── chat_handlers/             # TwitchHandler, TikTokHandler, KickHandler, YoutubeHandler
 ├── core/                      # ChatManager, SettingsManager, HotkeyManager
 ├── ui/
-│   ├── main_window.py           # ChatWindow (orquestrador principal)
-│   ├── config_window.py         # ConfigWindow (painel de configurações)
-│   └── widgets/                 # Pacote de widgets modulares (extraídos do monolito)
+│   ├── main_window.py               # ChatWindow (orquestrador principal)
+│   ├── config_window.py             # ConfigWindow (painel de configurações)
+│   ├── tiktok_tts_users_dialog.py   # TikTokTTSUsersDialog + ToggleSwitch + SpecialUsersDialog
+│   └── widgets/                     # Pacote de widgets modulares (extraídos do monolito)
 │       ├── __init__.py          # Re-exporta todas as classes públicas
 │       ├── chat_page.py         # ChatPageWidget — feed de chat, scroll, mensagens
 │       ├── notifications.py     # JoinNotificationBanner — banner animado de entrada
@@ -59,9 +60,13 @@ stats_updated = pyqtSignal(int, int, int, int)  # (viewers, uptime, likes, total
 
 `total_views` é exclusivo do TikTok (via `RoomUserSeqEvent.total_user`). Twitch e Kick emitem `0`.
 
-## Criptografia DPAPI
+## Criptografia DPAPI (Fail-Closed)
 
-O `tiktok_session_id` é criptografado automaticamente pelo `SettingsManager` via `win32crypt`. Tokens em texto puro são convertidos ao próximo save. O valor no JSON aparece como `DPAPI:AQAAACMnd...`.
+O `tiktok_session_id` é protegido pelo `SettingsManager` (`core/settings_manager.py`) via `win32crypt` utilizando as funções `protect_session_id()` e `unprotect_session_id()`. O valor no JSON aparece como `DPAPI:AQAAACMnd...`.
+
+- **Sem fallback para texto puro**: Se `CryptProtectData` falhar, a credencial não é salva (preserva eventual `DPAPI:` válida existente no disco e salva apenas preferências não sensíveis).
+- **Leitura conservadora**: Valores sem prefixo `DPAPI:` encontrados em arquivos antigos são ignorados na leitura (`last_credential_error = "unprotected_format"`) e exigem novo login.
+- **Testes automatizados**: Execute `python tests/test_dpapi_settings.py` para validar todos os cenários de sucesso, falha, backup `.bak` e ausência de vazamento em logs.
 
 ## Adicionando Nova Plataforma
 

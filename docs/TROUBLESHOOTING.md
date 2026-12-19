@@ -253,11 +253,24 @@ py -m pip install -r requirements.txt
 
 ---
 
-### `tiktok_session_id` retorna vazio / erro ao descriptografar
+### `tiktok_session_id` retorna vazio / erro ao descriptografar ou proteger (DPAPI)
 
-**Causa**: O token foi gerado em outra máquina ou conta Windows diferente.
+**Causas possíveis**:
+- O token foi gerado em outra máquina ou conta Windows diferente (`CryptUnprotectData` falha).
+- Um arquivo antigo continha um valor sem o prefixo `DPAPI:` (ignorado por segurança).
+- O serviço de criptografia do Windows (DPAPI) falhou ao tentar salvar a nova sessão (por segurança *fail-closed*, o app nunca grava a credencial em texto puro).
 
-**Solução**: No aplicativo, ir em Configurações → TikTok → fazer login novamente para gerar um novo token nesta máquina.
+**Solução**: No aplicativo, ir em **Configurações → TikTok → Fazer Login no TikTok** para gerar e proteger um novo token nesta máquina.
+
+---
+
+### Muitas mensagens `js: ...` no console ao abrir o login do TikTok
+
+**Sintomas**: Ao abrir a janela de login do TikTok, o terminal exibe várias linhas repetidas como `js: The Content Security Policy directive 'upgrade-insecure-requests' is ignored...` ou `js: AppContext will be overwritten`.
+
+**Causa**: São logs normais do próprio site oficial do TikTok sendo executados dentro do motor Chromium do `PyQt6-WebEngine`.
+
+**Solução**: Nenhuma ação necessária — é um comportamento esperado do navegador embutido e não afeta o aplicativo nem a segurança da sessão.
 
 ---
 

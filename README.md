@@ -44,7 +44,7 @@ O **Furious Multi Chat Pro** é uma aplicação desktop de alta performance cria
 - **🔔 Notificações Visuais**: Alertas em formato de banner animado quando novos espectadores entram na live.
 - **🛡️ Ferramentas de Moderação**: Sistema de *Blacklist* para censurar automaticamente palavras indesejadas.
 - **⏳ Controle de Leitura**: Sistema de atraso e espaçamento de mensagens para facilitar a leitura em chats muito movimentados.
-- **🗣️ Bot de Voz (TTS) Multi-Motor**: Leitura de mensagens com suporte a **dois motores**: vozes neurais de alta fidelidade (Microsoft Edge/Azure) e **Google TTS alternativo** (estável e imune a bloqueios de token da Microsoft), com configuração por plataforma e filtro anti-spam.
+- **🗣️ Bot de Voz (TTS) Multi-Motor**: Leitura de mensagens com suporte a **dois motores**: vozes neurais de alta fidelidade (Microsoft Edge/Azure) e **Google TTS alternativo** (estável e imune a bloqueios de token da Microsoft), com ajuste de **velocidade** (`-50%` a `+100%`), **tom** (`-50Hz` a `+50Hz`), **botão de teste instantâneo** antes de salvar, filtro anti-spam e **regras exclusivas de usuários permitidos no TikTok** (Seguidores, Super Fãs/Assinantes, Moderadores, Membros da equipe por nível mínimo `1–50`, Maiores doadores `Top 1–10` e Usuários especiais).
 - **🔒 Segurança de Dados (DPAPI)**: O token de sessão do TikTok é armazenado criptografado no `settings.json` usando a **Windows DPAPI**, vinculado ao usuário do Windows — ilegível por vírus ou outros programas.
 - **🌍 Internacionalização**: Suporte nativo para Português (Brasil) e Inglês.
 
@@ -100,10 +100,22 @@ Na primeira execução, o sistema gerará automaticamente o arquivo `settings.js
     "tts_enabled": false,
     "tts_engine": "edge",
     "tts_volume": 100,
+    "tts_rate": 0,
+    "tts_pitch": 0,
     "tts_voice_twitch": "pt-BR-AntonioNeural",
     "tts_voice_tiktok": "pt-BR-FranciscaNeural",
     "tts_voice_kick": "pt-BR-ThalitaMultilingualNeural",
     "tts_voice_youtube": "pt-BR-DonatoNeural",
+    "tts_tiktok_all_users": true,
+    "tts_tiktok_followers": false,
+    "tts_tiktok_subscribers": false,
+    "tts_tiktok_moderators": false,
+    "tts_tiktok_team_members": false,
+    "tts_tiktok_team_min_level": 1,
+    "tts_tiktok_top_gifters": false,
+    "tts_tiktok_top_gifters_count": 3,
+    "tts_tiktok_special_enabled": false,
+    "tts_tiktok_special_users": [],
     "hotkey_toggle_visibility": "ctrl+shift+h",
     "hotkey_clear_chat": "ctrl+shift+c",
     "hotkey_toggle_tts": "ctrl+m",

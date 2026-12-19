@@ -7,8 +7,143 @@ import asyncio
 import threading
 import logging
 from datetime import datetime
-from collections import deque
+from collections import OrderedDict, deque
 from PyQt6.QtCore import QObject, QTimer
+
+_TIKTOK_ROLES_LOCK = threading.Lock()
+_TIKTOK_ROLES_CACHE: OrderedDict[str, dict] = OrderedDict()
+_TIKTOK_ROLES_MAX = 500
+
+
+def _role_lookup_keys(name: str) -> list[str]:
+    if not name:
+        return []
+    no_html = re.sub(r'<[^>]+>', '', str(name)).strip()
+    cleaned = TextCleaner.clean(no_html).strip()
+    keys = []
+    for candidate in (no_html, cleaned):
+        k = candidate.lstrip("@").strip().lower()
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+def register_tiktok_user_roles(author: str, roles: dict, merge: bool = False, partial: bool = False):
+    """Armazena em memória os atributos recentes de um usuário do TikTok para filtragem de TTS."""
+    if not author or not isinstance(roles, dict):
+        return
+
+    keys = _role_lookup_keys(author)
+    for extra_field in ("username", "nickname"):
+        val = str(roles.get(extra_field, "") or "").strip()
+        for k in _role_lookup_keys(val):
+            if k not in keys:
+                keys.append(k)
+
+    if not keys:
+        return
+
+    with _TIKTOK_ROLES_LOCK:
+        merged = dict(roles)
+        prev = None
+        for k in keys:
+            if k in _TIKTOK_ROLES_CACHE:
+                prev = _TIKTOK_ROLES_CACHE[k]
+                break
+
+        if prev:
+            if partial or merge:
+                # Atualização parcial (FollowEvent / RoomUserSeqEvent): preserva campos não informados
+                for bfield in ("is_follower", "is_subscriber", "is_moderator"):
+                    if bfield not in merged:
+                        merged[bfield] = bool(prev.get(bfield))
+                    elif merge:
+                        merged[bfield] = bool(prev.get(bfield) or merged.get(bfield))
+                for ifield in ("team_level", "top_gifter_rank"):
+                    if ifield not in merged:
+                        merged[ifield] = int(prev.get(ifield, 0) or 0)
+                    elif merge:
+                        p_val = int(prev.get(ifield, 0) or 0)
+                        n_val = int(merged.get(ifield, 0) or 0)
+                        merged[ifield] = (n_val if n_val > 0 else p_val) if ifield == "top_gifter_rank" else max(p_val, n_val)
+            else:
+                # Evento completo (CommentEvent): reflete o estado atual (ex: deixou de seguir -> False)
+                # Preserva apenas top_gifter_rank recente caso o comentário venha com 0
+                if int(merged.get("top_gifter_rank", 0) or 0) == 0 and int(prev.get("top_gifter_rank", 0) or 0) > 0:
+                    merged["top_gifter_rank"] = int(prev.get("top_gifter_rank", 0))
+
+            for sfield in ("username", "nickname"):
+                if not merged.get(sfield) and prev.get(sfield):
+                    merged[sfield] = prev[sfield]
+
+        for k in keys:
+            _TIKTOK_ROLES_CACHE[k] = merged
+            _TIKTOK_ROLES_CACHE.move_to_end(k)
+        while len(_TIKTOK_ROLES_CACHE) > _TIKTOK_ROLES_MAX:
+            _TIKTOK_ROLES_CACHE.popitem(last=False)
+
+
+def get_tiktok_user_roles(author: str) -> dict:
+    keys = _role_lookup_keys(author)
+    if not keys:
+        return {}
+    with _TIKTOK_ROLES_LOCK:
+        for k in keys:
+            if k in _TIKTOK_ROLES_CACHE:
+                return dict(_TIKTOK_ROLES_CACHE[k])
+    return {}
+
+
+def is_tiktok_user_allowed_for_tts(author: str, settings_dict: dict, roles: dict | None = None) -> bool:
+    """
+    Avalia se um usuário do TikTok tem permissão para ter a mensagem lida pelo TTS.
+    Regras estilo TikFinity:
+      - Se 'tts_tiktok_all_users' estiver True -> permite todos.
+      - Caso contrário, verifica os grupos habilitados (Seguidores, Super Fãs/Assinantes,
+        Moderadores, Membros da equipe >= nível mín., Maiores doadores <= Top X, Usuários especiais).
+    """
+    if not settings_dict or settings_dict.get("tts_tiktok_all_users", True):
+        return True
+
+    user_roles = roles if roles is not None else get_tiktok_user_roles(author)
+
+    if settings_dict.get("tts_tiktok_followers", False) and user_roles.get("is_follower"):
+        return True
+
+    if settings_dict.get("tts_tiktok_subscribers", False) and user_roles.get("is_subscriber"):
+        return True
+
+    if settings_dict.get("tts_tiktok_moderators", False) and user_roles.get("is_moderator"):
+        return True
+
+    if settings_dict.get("tts_tiktok_team_members", False):
+        min_lvl = int(settings_dict.get("tts_tiktok_team_min_level", 1) or 1)
+        if int(user_roles.get("team_level", 0) or 0) >= min_lvl:
+            return True
+
+    if settings_dict.get("tts_tiktok_top_gifters", False):
+        max_rank = int(settings_dict.get("tts_tiktok_top_gifters_count", 3) or 3)
+        rank = int(user_roles.get("top_gifter_rank", 0) or 0)
+        if 0 < rank <= max_rank:
+            return True
+
+    if settings_dict.get("tts_tiktok_special_enabled", False):
+        special_list = {
+            str(u).strip().lstrip("@").lower()
+            for u in (settings_dict.get("tts_tiktok_special_users") or [])
+            if str(u).strip()
+        }
+        if special_list:
+            candidates = {
+                str(author or "").strip().lstrip("@").lower(),
+                str(user_roles.get("username", "") or "").strip().lstrip("@").lower(),
+                str(user_roles.get("nickname", "") or "").strip().lstrip("@").lower(),
+            }
+            candidates.discard("")
+            if candidates & special_list:
+                return True
+
+    return False
 
 logger = logging.getLogger("TTSManager")
 
@@ -182,6 +317,8 @@ class TTSManager(QObject):
         self.current_channel = None
         self.play_start_time = None
         self.download_semaphore = None
+        self._is_testing = False
+        self._test_volume_override = None
         
         self.default_voices = {
             "twitch": "pt-BR-AntonioNeural",
@@ -254,6 +391,8 @@ class TTSManager(QObject):
             self.current_playing_file = None
         self.current_channel = None
         self.play_start_time = None
+        self._is_testing = False
+        self._test_volume_override = None
         if cleared_count > 0:
             log_tts("DEBUG", f"[LIMPEZA] Fila limpa: {cleared_count} audio(s) descartado(s).")
 
@@ -281,6 +420,10 @@ class TTSManager(QObject):
             if not settings.settings.get(f"tts_enabled_{platform}", True):
                 log_tts("DEBUG", f"[PAUSA] Ignorada de '{clean_user}': TTS desativado para a plataforma '{platform}'.")
                 return
+            if platform == "tiktok" and not is_tiktok_user_allowed_for_tts(user, settings.settings):
+                roles_dbg = get_tiktok_user_roles(user)
+                log_tts("DEBUG", f"[FILTRO TIKTOK] Ignorada de '{clean_user}': usuario fora dos grupos permitidos (roles={roles_dbg}).")
+                return
             
         if not clean_text:
             log_tts("DEBUG", f"[PULO] Ignorada de '{clean_user}': Texto vazio apos limpeza/blacklist.")
@@ -295,19 +438,56 @@ class TTSManager(QObject):
         message_to_read = f"{clean_user} disse: {clean_text}"
         
         voice = self.default_voices.get(platform, "pt-BR-FranciscaNeural")
+        rate_val = 0
+        pitch_val = 0
         if settings:
             voice = settings.settings.get(f"tts_voice_{platform}", voice)
-        
+            rate_val = int(settings.settings.get("tts_rate", 0))
+            pitch_val = int(settings.settings.get("tts_pitch", 0))
+
+        rate_str = f"{rate_val:+d}%"
+        pitch_str = f"{pitch_val:+d}Hz"
+
         self.downloading_count += 1
-        log_tts("INFO", f"[ACEITA] '{message_to_read}' [Plataforma: {platform} | Voz: {voice}]")
-        asyncio.run_coroutine_threadsafe(self._download_and_queue(message_to_read, voice), self.loop)
+        log_tts("INFO", f"[ACEITA] '{message_to_read}' [Plataforma: {platform} | Voz: {voice} | Vel: {rate_str} | Tom: {pitch_str}]")
+        asyncio.run_coroutine_threadsafe(
+            self._download_and_queue(message_to_read, voice, rate_str=rate_str, pitch_str=pitch_str),
+            self.loop
+        )
+
+    def test_voice(self, text: str, voice: str, engine: str = "edge", rate: int = 0, pitch: int = 0, volume: int = 100):
+        """Reproduz uma frase de teste com as configurações atuais (antes mesmo de salvar)."""
+        if not TTS_AVAILABLE:
+            log_tts("WARNING", "[TESTE] Biblioteca TTS nao disponivel.")
+            return
+
+        self.clear_queue()
+        self._is_testing = True
+        self._test_volume_override = max(0.0, min(1.0, volume / 100.0))
+
+        rate_str = f"{int(rate):+d}%"
+        pitch_str = f"{int(pitch):+d}Hz"
+        self.downloading_count += 1
+        log_tts("INFO", f"[TESTE] Motor: {engine} | Voz: {voice} | Vel: {rate_str} | Tom: {pitch_str} | Vol: {volume}%")
+        asyncio.run_coroutine_threadsafe(
+            self._download_and_queue(
+                text,
+                voice,
+                engine=engine,
+                rate_str=rate_str,
+                pitch_str=pitch_str,
+                rate_int=int(rate),
+                ignore_enabled_check=True
+            ),
+            self.loop
+        )
 
     def _check_queue(self):
         if not TTS_AVAILABLE or self.is_muted:
             return
             
         settings = getattr(self.parent_window, "settings_manager", None)
-        if settings and not settings.settings.get("tts_enabled", True):
+        if settings and not settings.settings.get("tts_enabled", True) and not getattr(self, "_is_testing", False):
             self.clear_queue()
             return
             
@@ -351,7 +531,10 @@ class TTSManager(QObject):
         if self.queue:
             temp_path = self.queue.popleft()
             try:
-                vol = (settings.settings.get("tts_volume", 100) / 100.0) if settings else 1.0
+                if self._test_volume_override is not None:
+                    vol = self._test_volume_override
+                else:
+                    vol = (settings.settings.get("tts_volume", 100) / 100.0) if settings else 1.0
                 file_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
                 
                 try:
@@ -376,11 +559,18 @@ class TTSManager(QObject):
                 if os.path.exists(temp_path):
                     try: os.remove(temp_path)
                     except: pass
+        elif self.downloading_count == 0:
+            self._is_testing = False
+            self._test_volume_override = None
 
-    async def _download_and_queue(self, text, voice):
+    async def _download_and_queue(self, text, voice, engine=None, rate_str="+0%", pitch_str="+0Hz", rate_int=None, ignore_enabled_check=False):
         """Roteador de motor TTS com fila de download serializada e fallback automático."""
         settings = getattr(self.parent_window, "settings_manager", None)
-        engine = settings.settings.get("tts_engine", "edge") if settings else "edge"
+        if engine is None:
+            engine = settings.settings.get("tts_engine", "edge") if settings else "edge"
+        if rate_int is None:
+            rate_int = int(settings.settings.get("tts_rate", 0)) if settings else 0
+        use_slow = rate_int <= -25
 
         try:
             # Semáforo garante que solicitações não ocorram em rajadas paralelas simultâneas
@@ -390,22 +580,24 @@ class TTSManager(QObject):
             async with self.download_semaphore:
                 if engine == "google":
                     await asyncio.get_event_loop().run_in_executor(
-                        None, self._download_gtts, text
+                        None, self._download_gtts, text, use_slow, ignore_enabled_check
                     )
                 else:
                     # Motor Edge TTS com fallback automático para Google se a Microsoft falhar
-                    success = await self._download_edge(text, voice)
+                    success = await self._download_edge(
+                        text, voice, rate_str=rate_str, pitch_str=pitch_str, ignore_enabled_check=ignore_enabled_check
+                    )
                     if not success and GTTS_AVAILABLE:
                         log_tts("WARNING", f"[CONTINGENCIA] Edge TTS falhou para '{text[:30]}...'. Acionando fallback para Google TTS...")
                         await asyncio.get_event_loop().run_in_executor(
-                            None, self._download_gtts, text
+                            None, self._download_gtts, text, use_slow, ignore_enabled_check
                         )
         except Exception as e:
             log_tts("ERROR", f"[ERRO] Erro critico em _download_and_queue: {e}")
         finally:
             self.downloading_count = max(0, self.downloading_count - 1)
 
-    async def _download_edge(self, text, voice) -> bool:
+    async def _download_edge(self, text, voice, rate_str="+0%", pitch_str="+0Hz", ignore_enabled_check=False) -> bool:
         """Motor: Microsoft Edge TTS com timeout e diagnóstico detalhado."""
         temp_path = None
         t0 = time.time()
@@ -414,8 +606,8 @@ class TTSManager(QObject):
             temp_path = temp_file.name
             temp_file.close()
 
-            log_tts("INFO", f"[EDGE] Sintetizando via Microsoft Edge (Voz: {voice})...")
-            communicate = edge_tts.Communicate(text, voice)
+            log_tts("INFO", f"[EDGE] Sintetizando via Microsoft Edge (Voz: {voice} | Vel: {rate_str} | Tom: {pitch_str})...")
+            communicate = edge_tts.Communicate(text, voice, rate=rate_str, pitch=pitch_str)
             
             # Timeout de 12 segundos para não prender a fila se a conexão cair
             await asyncio.wait_for(communicate.save(temp_path), timeout=12.0)
@@ -431,7 +623,7 @@ class TTSManager(QObject):
 
             # Se mutou durante o download, descarta
             settings = getattr(self.parent_window, "settings_manager", None)
-            if self.is_muted or (settings and not settings.settings.get("tts_enabled", True)):
+            if not ignore_enabled_check and (self.is_muted or (settings and not settings.settings.get("tts_enabled", True))):
                 log_tts("DEBUG", "[EDGE] Descartando audio gerado pois o bot foi silenciado durante o download.")
                 if os.path.exists(temp_path):
                     os.remove(temp_path)
@@ -455,7 +647,7 @@ class TTSManager(QObject):
                 except: pass
             return False
 
-    def _download_gtts(self, text) -> bool:
+    def _download_gtts(self, text, slow=False, ignore_enabled_check=False) -> bool:
         """Motor alternativo: Google TTS (gTTS). Roda em thread executor."""
         temp_path = None
         t0 = time.time()
@@ -468,8 +660,8 @@ class TTSManager(QObject):
             temp_path = temp_file.name
             temp_file.close()
 
-            log_tts("INFO", "[GOOGLE] Sintetizando via Google TTS...")
-            tts = GoogleTTS(text=text, lang="pt", slow=False)
+            log_tts("INFO", f"[GOOGLE] Sintetizando via Google TTS (slow={slow})...")
+            tts = GoogleTTS(text=text, lang="pt", slow=slow)
             tts.save(temp_path)
 
             size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
@@ -483,7 +675,7 @@ class TTSManager(QObject):
 
             # Se mutou durante o download, descarta
             settings = getattr(self.parent_window, "settings_manager", None)
-            if self.is_muted or (settings and not settings.settings.get("tts_enabled", True)):
+            if not ignore_enabled_check and (self.is_muted or (settings and not settings.settings.get("tts_enabled", True))):
                 log_tts("DEBUG", "[GOOGLE] Descartando audio gerado pois o bot foi silenciado.")
                 if os.path.exists(temp_path):
                     os.remove(temp_path)

@@ -114,6 +114,23 @@ Adiciona delay entre mensagens (em segundos). Útil se você quer ler cada mensa
 
 Lista de palavras que serão censuradas no chat (substituídas por `*****`). Configure em Configurações → Comportamento. O filtro usa boundary regex — a palavra "anal" na blacklist NÃO censura a palavra "canal".
 
+### Como funciona o ajuste de velocidade, tom e teste de voz do TTS?
+
+Na seção **Voz do Bot (TTS)** das Configurações:
+- **Velocidade padrão (`-50%` a `+100%`)** e **Tom padrão (`-50Hz` a `+50Hz`)** permitem personalizar a fala do bot (com botão de reset rápido ao lado de cada barra).
+- O botão **Testar Voz** reproduz uma frase de exemplo na hora com as configurações atuais, antes mesmo de salvar.
+- **Observação sobre o Google TTS**: O motor alternativo do Google (`gTTS`) não suporta ajuste de tom em Hz (o controle fica desabilitado) e usa modo lento apenas quando a velocidade é ajustada para `-25%` ou menor.
+
+### Como filtrar quem o Bot de Voz lê no TikTok?
+
+Na seção **Voz do Bot (TTS)**, clique em **Usuários Permitidos (TikTok)**:
+- Desligue **Todos os Usuários** para ativar os filtros individuais por grupo: **Seguidores**, **Super Fãs / Assinantes**, **Moderadores**, **Membros da equipe (Nível mín. 1 a 50)**, **Maiores doadores (Top 1 a 10)** e **Usuários especiais** (lista personalizada de `@usernames`).
+- As alterações são salvas automaticamente e afetam apenas o TikTok (Twitch, Kick e YouTube continuam sendo lidos normalmente).
+
+### É normal o Bot de Voz demorar cerca de 2 segundos para começar a falar?
+
+Sim. Cada mensagem é enviada aos servidores do Microsoft Edge TTS, sintetizada em áudio `.mp3` (~1,5s a 2,2s) e verificada pela fila de reprodução (`300ms`). Se outra mensagem já estiver tocando, a próxima aguarda na fila para não encavalar vozes.
+
 ---
 
 ## Segurança dos Dados

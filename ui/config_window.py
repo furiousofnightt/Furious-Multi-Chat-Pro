@@ -320,6 +320,99 @@ class ConfigWindow(QDialog):
         vol_row.addWidget(self.tts_volume_slider); vol_row.addWidget(self.tts_volume_val_label)
         left_layout.addLayout(vol_row)
 
+        # --- Velocidade padrão (Rate) ---
+        rate_row = QHBoxLayout()
+        rate_row.addWidget(QLabel(get_translation("tts_rate_label", lang)))
+        self.tts_rate_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tts_rate_slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.tts_rate_slider.installEventFilter(_wheel_ignore)
+        self.tts_rate_slider.setRange(-50, 100)
+        current_rate = int(self.settings_manager.settings.get("tts_rate", 0))
+        self.tts_rate_slider.setValue(current_rate)
+        self.tts_rate_val_label = QLabel(f"{current_rate:+d}%")
+        self.tts_rate_val_label.setFixedWidth(44)
+        self.tts_rate_slider.valueChanged.connect(lambda v: self.tts_rate_val_label.setText(f"{v:+d}%"))
+        reset_icon_path = resource_path("assets/reconnect.svg")
+        reset_btn_style = """
+            QPushButton {
+                background-color: transparent;
+                border: none;
+                border-radius: 4px;
+                padding: 0px;
+            }
+            QPushButton:hover {
+                background-color: #333;
+            }
+            QPushButton:disabled {
+                opacity: 0.35;
+            }
+        """
+        self.tts_rate_reset_btn = QPushButton()
+        self.tts_rate_reset_btn.setIcon(QIcon(reset_icon_path))
+        self.tts_rate_reset_btn.setFixedSize(22, 22)
+        self.tts_rate_reset_btn.setStyleSheet(reset_btn_style)
+        self.tts_rate_reset_btn.setToolTip(get_translation("tts_reset_tooltip", lang))
+        self.tts_rate_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tts_rate_reset_btn.clicked.connect(lambda: self.tts_rate_slider.setValue(0))
+        rate_row.addWidget(self.tts_rate_slider)
+        rate_row.addWidget(self.tts_rate_val_label)
+        rate_row.addWidget(self.tts_rate_reset_btn)
+        left_layout.addLayout(rate_row)
+
+        # --- Tom padrão (Pitch) ---
+        pitch_row = QHBoxLayout()
+        pitch_row.addWidget(QLabel(get_translation("tts_pitch_label", lang)))
+        self.tts_pitch_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tts_pitch_slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.tts_pitch_slider.installEventFilter(_wheel_ignore)
+        self.tts_pitch_slider.setRange(-50, 50)
+        current_pitch = int(self.settings_manager.settings.get("tts_pitch", 0))
+        self.tts_pitch_slider.setValue(current_pitch)
+        self.tts_pitch_val_label = QLabel(f"{current_pitch:+d}Hz")
+        self.tts_pitch_val_label.setFixedWidth(44)
+        self.tts_pitch_slider.valueChanged.connect(lambda v: self.tts_pitch_val_label.setText(f"{v:+d}Hz"))
+        self.tts_pitch_reset_btn = QPushButton()
+        self.tts_pitch_reset_btn.setIcon(QIcon(reset_icon_path))
+        self.tts_pitch_reset_btn.setFixedSize(22, 22)
+        self.tts_pitch_reset_btn.setStyleSheet(reset_btn_style)
+        self.tts_pitch_reset_btn.setToolTip(get_translation("tts_reset_tooltip", lang))
+        self.tts_pitch_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tts_pitch_reset_btn.clicked.connect(lambda: self.tts_pitch_slider.setValue(0))
+        pitch_row.addWidget(self.tts_pitch_slider)
+        pitch_row.addWidget(self.tts_pitch_val_label)
+        pitch_row.addWidget(self.tts_pitch_reset_btn)
+        left_layout.addLayout(pitch_row)
+
+        # --- Botão de Teste de Voz ---
+        self.tts_test_btn = QPushButton(get_translation("tts_test_btn", lang))
+        self.tts_test_btn.setIcon(QIcon(resource_path("assets/speaker.svg")))
+        self.tts_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tts_test_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2b4c6f; color: white; font-weight: bold;
+                border: 1px solid #3a6b9e; border-radius: 5px; padding: 6px 10px;
+                font-size: 11px;
+            }
+            QPushButton:hover { background-color: #3a6b9e; }
+        """)
+        self.tts_test_btn.clicked.connect(self._test_tts_voice)
+        left_layout.addWidget(self.tts_test_btn)
+
+        # --- Botão de Usuários Permitidos (TikTok) ---
+        self.tts_tiktok_users_btn = QPushButton(get_translation("tts_tiktok_users_btn", lang))
+        self.tts_tiktok_users_btn.setIcon(QIcon(resource_path("assets/users.svg")))
+        self.tts_tiktok_users_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tts_tiktok_users_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2b2b2b; color: #f0f0f0; font-weight: bold;
+                border: 1px solid #444; border-radius: 5px; padding: 6px 10px;
+                font-size: 11px;
+            }
+            QPushButton:hover { background-color: #3a3a3a; border-color: #fe2c55; }
+        """)
+        self.tts_tiktok_users_btn.clicked.connect(self._open_tiktok_tts_users_dialog)
+        left_layout.addWidget(self.tts_tiktok_users_btn)
+
         self.voices_list = [
             (get_translation("voice_antonio", lang), "pt-BR-AntonioNeural"),
             (get_translation("voice_francisca", lang), "pt-BR-FranciscaNeural"),
@@ -372,6 +465,11 @@ class ConfigWindow(QDialog):
             self._google_info_label.setVisible(is_google)
             for w in self._voice_combo_rows:
                 w.setVisible(not is_google)
+            self.tts_pitch_slider.setEnabled(not is_google)
+            self.tts_pitch_reset_btn.setEnabled(not is_google)
+            self.tts_pitch_slider.setToolTip(
+                get_translation("tts_pitch_google_disabled", lang) if is_google else ""
+            )
 
         self.combo_tts_engine.currentIndexChanged.connect(on_engine_changed)
 
@@ -380,6 +478,11 @@ class ConfigWindow(QDialog):
         self._google_info_label.setVisible(_init_google)
         for _w in self._voice_combo_rows:
             _w.setVisible(not _init_google)
+        self.tts_pitch_slider.setEnabled(not _init_google)
+        self.tts_pitch_reset_btn.setEnabled(not _init_google)
+        self.tts_pitch_slider.setToolTip(
+            get_translation("tts_pitch_google_disabled", lang) if _init_google else ""
+        )
 
 
 
@@ -657,7 +760,11 @@ class ConfigWindow(QDialog):
                 QPushButton:hover { background-color: #c0392b; color: white; }
             """)
         else:
-            self.tiktok_login_status_lbl.setText(get_translation("tiktok_not_connected_status", lang))
+            cred_err = getattr(self.settings_manager, "last_credential_error", None)
+            if cred_err in ("decrypt_failed", "unprotected_format"):
+                self.tiktok_login_status_lbl.setText(get_translation("tiktok_dpapi_load_error", lang))
+            else:
+                self.tiktok_login_status_lbl.setText(get_translation("tiktok_not_connected_status", lang))
             self.tiktok_login_status_lbl.setStyleSheet("color: #ff8888; font-size: 10px;")
             self.tiktok_login_btn.setText(get_translation("tiktok_login_btn", lang))
             self.tiktok_login_btn.setStyleSheet("""
@@ -713,12 +820,58 @@ class ConfigWindow(QDialog):
     def _on_tiktok_login_success(self, session_id):
         """Chamado quando o login é detectado — salva o sessionid imediatamente."""
         lang = self.settings_manager.settings.get("language", "pt-br")
+        previous_session = self.tiktok_session_id
         self.tiktok_session_id = session_id
         self.settings_manager.settings["tiktok_session_id"] = session_id
-        
-        self.settings_manager.save_settings()
+
+        saved_ok = self.settings_manager.save_settings()
+        if not saved_ok and getattr(self.settings_manager, "last_credential_error", None):
+            self.tiktok_session_id = previous_session
+            self.settings_manager.settings["tiktok_session_id"] = previous_session
+            self._update_tiktok_login_ui()
+            QMessageBox.warning(
+                self,
+                get_translation("tiktok_dpapi_error_title", lang),
+                get_translation("tiktok_dpapi_save_error", lang),
+                QMessageBox.StandardButton.Ok
+            )
+            return
+
         self._update_tiktok_login_ui()
         QMessageBox.information(self, "OK", get_translation("tiktok_login_success", lang), QMessageBox.StandardButton.Ok)
+
+    def _open_tiktok_tts_users_dialog(self):
+        """Abre o diálogo de usuários permitidos e especiais para o TTS do TikTok."""
+        from ui.tiktok_tts_users_dialog import TikTokTTSUsersDialog
+        dlg = TikTokTTSUsersDialog(self.settings_manager, parent=self)
+        dlg.exec()
+
+    def _test_tts_voice(self):
+        """Reproduz uma frase de teste usando velocidade, tom, volume e voz atuais antes de salvar."""
+        if not hasattr(self.main_window, "tts_manager"):
+            return
+        lang = self.settings_manager.settings.get("language", "pt-br")
+        engine = self.combo_tts_engine.currentData() or "edge"
+        volume = self.tts_volume_slider.value()
+        rate = self.tts_rate_slider.value()
+        pitch = self.tts_pitch_slider.value()
+
+        # Escolhe a voz da primeira plataforma habilitada (fallback para Twitch)
+        voice = self.combo_twitch.currentData() or "pt-BR-AntonioNeural"
+        for chk, cmb in (
+            (self.check_twitch, self.combo_twitch),
+            (self.check_tiktok, self.combo_tiktok),
+            (self.check_kick, self.combo_kick),
+            (self.check_youtube, self.combo_youtube),
+        ):
+            if chk.isChecked() and cmb.currentData():
+                voice = cmb.currentData()
+                break
+
+        phrase = get_translation("tts_test_phrase", lang)
+        self.main_window.tts_manager.test_voice(
+            phrase, voice=voice, engine=engine, rate=rate, pitch=pitch, volume=volume
+        )
 
     def confirm_quit(self):
         lang = self.settings_manager.settings.get("language", "pt-br")
@@ -873,6 +1026,8 @@ class ConfigWindow(QDialog):
         
         self.settings_manager.settings["tts_enabled"] = self.tts_enable_check.isChecked()
         self.settings_manager.settings["tts_volume"] = self.tts_volume_slider.value()
+        self.settings_manager.settings["tts_rate"] = self.tts_rate_slider.value()
+        self.settings_manager.settings["tts_pitch"] = self.tts_pitch_slider.value()
         self.settings_manager.settings["tts_engine"] = self.combo_tts_engine.currentData()
         
         self.settings_manager.settings["tts_enabled_twitch"] = self.check_twitch.isChecked()
@@ -899,7 +1054,15 @@ class ConfigWindow(QDialog):
         self.settings_manager.settings["hotkey_clear_chat"] = self.hotkey_clear_field.text().strip() or "ctrl+shift+c"
         self.settings_manager.settings["hotkey_clickthrough"] = self.hotkey_clickthrough_field.text().strip() or "ctrl+alt+t"
         
-        self.settings_manager.save_settings()
+        saved_ok = self.settings_manager.save_settings()
+        if not saved_ok and getattr(self.settings_manager, "last_credential_error", None):
+            lang = self.settings_manager.settings.get("language", "pt-br")
+            QMessageBox.warning(
+                self,
+                get_translation("tiktok_dpapi_error_title", lang),
+                get_translation("tiktok_dpapi_save_error", lang),
+                QMessageBox.StandardButton.Ok
+            )
         
         # Ao salvar, limpa toda a fila de voz antiga para aplicar as configurações apenas em novas mensagens
         if hasattr(self.main_window, "tts_manager"):

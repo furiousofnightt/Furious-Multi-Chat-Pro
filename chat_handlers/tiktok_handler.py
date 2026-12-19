@@ -605,12 +605,193 @@ class TikTokHandler(BaseChatHandler):
                         if not self._create_time:
                             asyncio.create_task(_sync_uptime_background())
 
+                    # Atualiza ranking dos maiores doadores (Top 1..10) para o filtro do TTS
+                    try:
+                        ranks = getattr(event, 'ranks', None) or getattr(event, 'ranks_list', None) or []
+                        if ranks:
+                            from utils.tts_engine import register_tiktok_user_roles
+                            for idx_r, r_item in enumerate(ranks[:10], start=1):
+                                r_user = getattr(r_item, 'user', None) or r_item
+                                r_nick = (
+                                    getattr(r_user, 'nick_name', None)
+                                    or getattr(r_user, 'nickname', None)
+                                    or getattr(r_user, 'username', None)
+                                    or ""
+                                )
+                                r_uname = str(getattr(r_user, 'username', None) or getattr(r_user, 'unique_id', None) or "").strip()
+                                r_rank = int(getattr(r_item, 'rank', 0) or idx_r)
+                                if r_nick or r_uname:
+                                    register_tiktok_user_roles(
+                                        r_nick or r_uname,
+                                        {"username": r_uname, "nickname": r_nick, "top_gifter_rank": r_rank},
+                                        partial=True,
+                                    )
+                    except Exception:
+                        pass
+
                     # Cálculo do uptime
                     current_start = self._create_time or getattr(self, '_start_ts', int(time.time()))
                     uptime_seconds = max(0, int(time.time()) - current_start)
                     self.stats_updated.emit(viewers, uptime_seconds, self._total_likes, getattr(self, '_total_views', 0))
 
 
+
+                def _register_tiktok_roles(author_name: str, user_obj):
+                    """Extrai e registra atributos do usuário TikTok para filtragem do TTS."""
+                    if not author_name or not user_obj:
+                        return
+                    try:
+                        from utils.tts_engine import register_tiktok_user_roles
+
+                        username = str(
+                            getattr(user_obj, 'username', None)
+                            or getattr(user_obj, 'unique_id', None)
+                            or getattr(user_obj, 'display_id', None)
+                            or ""
+                        ).strip()
+
+                        # Seguidor: verifica tanto user_obj.follow_status quanto follow_info.follow_status (0 = não segue, 1 = segue, 2 = amigo)
+                        follow_info = getattr(user_obj, 'follow_info', None)
+                        try:
+                            fs_root = int(getattr(user_obj, 'follow_status', 0) or 0)
+                        except Exception:
+                            fs_root = 0
+                        try:
+                            fs_info = int(getattr(follow_info, 'follow_status', 0) or 0) if follow_info is not None else 0
+                        except Exception:
+                            fs_info = 0
+
+                        is_follower = bool(
+                            getattr(user_obj, 'is_follower', False)
+                            or getattr(user_obj, 'is_friend', False)
+                            or fs_root in (1, 2)
+                            or fs_info in (1, 2)
+                        )
+
+                        # Super Fã / Assinante
+                        sub_info = getattr(user_obj, 'subscribe_info', None)
+                        is_subscriber = bool(
+                            getattr(user_obj, 'is_subscribe', False)
+                            or (getattr(sub_info, 'is_subscribe', False) if sub_info else False)
+                            or (getattr(sub_info, 'is_subscribed_to_anchor', False) if sub_info else False)
+                            or (int(getattr(sub_info, 'status', 0) or 0) > 0 if sub_info else False)
+                        )
+
+                        # Moderador
+                        user_attr = getattr(user_obj, 'user_attr', None)
+                        is_moderator = bool(
+                            getattr(user_obj, 'is_moderator', False)
+                            or (getattr(user_attr, 'is_admin', False) if user_attr else False)
+                        )
+
+                        # Membro da equipe / Fã-Clube
+                        fans_club = getattr(user_obj, 'fans_club', None)
+                        fc_data = getattr(fans_club, 'data', None) if fans_club else None
+                        team_level = int(getattr(fc_data, 'level', 0) or 0) if fc_data else 0
+                        if not team_level:
+                            fc_info = getattr(user_obj, 'fans_club_info', None)
+                            if fc_info:
+                                team_level = int(getattr(fc_info, 'fans_level', 0) or 0)
+                        if not team_level:
+                            for m_attr in ('member_level', 'member_rank'):
+                                mlvl = getattr(user_obj, m_attr, None)
+                                if mlvl is not None and str(mlvl).isdigit() and int(mlvl) > 0:
+                                    team_level = int(mlvl)
+                                    break
+                        if not team_level and fc_data and (getattr(fc_data, 'club_name', '') or '').strip():
+                            team_level = 1
+
+                        # Badges nativas via ExtendedUser._get_all_badge_info()
+                        try:
+                            if hasattr(user_obj, '_get_all_badge_info'):
+                                for b_name, b_lvl in user_obj._get_all_badge_info():
+                                    b_up = str(b_name).upper()
+                                    if b_up in ('ADMIN', 'MODERATOR'):
+                                        is_moderator = True
+                                    elif 'SUBSCRIBER' in b_up or 'SUPERFAN' in b_up:
+                                        is_subscriber = True
+                                    elif 'FAN' in b_up:
+                                        if str(b_lvl).isdigit():
+                                            team_level = max(team_level, int(b_lvl))
+                                        else:
+                                            team_level = max(team_level, 1)
+                        except Exception:
+                            pass
+
+                        top_gifter_rank = int(getattr(user_obj, 'top_vip_no', 0) or 0)
+
+                        def _badge_text(b_obj) -> str:
+                            parts = []
+                            for container in (getattr(b_obj, 'combine', None), b_obj):
+                                if not container:
+                                    continue
+                                t_obj = getattr(container, 'text', None)
+                                if t_obj:
+                                    pieces = getattr(t_obj, 'pieces', None) or []
+                                    parts.extend(str(p) for p in pieces if p is not None)
+                                    pat = getattr(t_obj, 'default_pattern', '') or ''
+                                    if pat:
+                                        parts.append(str(pat))
+                                s_val = getattr(container, 'str', '') or ''
+                                if s_val:
+                                    parts.append(str(s_val))
+                            return " ".join(parts).strip()
+
+                        raw_badges = (
+                            getattr(user_obj, 'badge_list', None)
+                            or getattr(user_obj, 'badges', None)
+                            or []
+                        )
+                        for b in raw_badges:
+                            scene_obj = getattr(b, 'scene_type', None) or getattr(b, 'badge_scene', None)
+                            scene_name = str(getattr(scene_obj, 'name', '') or scene_obj or '').upper()
+                            try:
+                                scene_val = int(getattr(scene_obj, 'value', -1))
+                            except Exception:
+                                scene_val = -1
+                            b_text = _badge_text(b)
+                            priv_extra = getattr(b, 'privilege_log_extra', None)
+                            log_extra = getattr(b, 'log_extra', None)
+                            extra_lvl = (
+                                (getattr(priv_extra, 'level', None) if priv_extra else None)
+                                or (getattr(log_extra, 'level', None) if log_extra else None)
+                            )
+                            b_lower = f"{scene_name} {b_text} {b}".lower()
+
+                            if scene_name in ('ADMIN', 'MODERATOR') or scene_val == 1 or any(k in b_lower for k in ('moderator', 'moderador', 'admin')):
+                                is_moderator = True
+
+                            if scene_name in ('SUBSCRIBER', 'NEW_SUBSCRIBER') or scene_val in (4, 7) or 'superfan' in b_lower or 'subscribe' in b_lower:
+                                is_subscriber = True
+
+                            if scene_val == 10 or 'fan' in scene_name.lower():
+                                if extra_lvl is not None and str(extra_lvl).isdigit() and int(extra_lvl) > 0:
+                                    team_level = max(team_level, int(extra_lvl))
+                                else:
+                                    m_lvl = re.search(r'(\d+)', b_text)
+                                    if m_lvl:
+                                        team_level = max(team_level, int(m_lvl.group(1)))
+                                    else:
+                                        team_level = max(team_level, 1)
+
+                            if scene_val == 6 or 'RANK_LIST' in scene_name or 'rank' in scene_name.lower():
+                                m_rk = re.search(r'(?:Nº|NO\.?|TOP|RANK)?\s*(\d+)', b_text, re.IGNORECASE)
+                                if m_rk:
+                                    rk_val = int(m_rk.group(1))
+                                    if rk_val > 0 and (top_gifter_rank == 0 or rk_val < top_gifter_rank):
+                                        top_gifter_rank = rk_val
+
+                        register_tiktok_user_roles(author_name, {
+                            "username": username,
+                            "nickname": author_name,
+                            "is_follower": is_follower,
+                            "is_subscriber": is_subscriber,
+                            "is_moderator": is_moderator,
+                            "team_level": team_level,
+                            "top_gifter_rank": top_gifter_rank,
+                        }, merge=False)
+                    except Exception:
+                        pass
 
                 def _emit_if_new(author, msg, author_display=None):
                     now = time.time()
@@ -761,6 +942,7 @@ class TikTokHandler(BaseChatHandler):
                         author_display = f"{avatar_html}{prefix_badges}{author}{suffix_badges}" if (avatar_html or prefix_badges or suffix_badges) else None
 
                         print(f"[TikTok] {author}: {msg[:50]}...", flush=True)
+                        _register_tiktok_roles(author, user_obj)
                         _emit_if_new(author, msg, author_display=author_display)
                     except Exception as e:
                         print(f"⚠️ on_comment erro: {e}")
@@ -789,6 +971,7 @@ class TikTokHandler(BaseChatHandler):
                                           or "Usuário")
 
                             print(f"[TikTok-Comments] {author}: {msg[:50]}...", flush=True)
+                            _register_tiktok_roles(author, ui)
                             _emit_if_new(author, msg)
                         except Exception as e:
                             print(f"⚠️ on_comments erro: {e}")
@@ -835,6 +1018,7 @@ class TikTokHandler(BaseChatHandler):
                                       or "Usuário")
 
                         print(f"[TikTok-Barrage] {author}: {msg[:50]}...", flush=True)
+                        _register_tiktok_roles(author, ui)
                         _emit_if_new(author, msg)
                     except Exception as e:
                         print(f"⚠️ on_barrage erro: {e}")
@@ -882,6 +1066,7 @@ class TikTokHandler(BaseChatHandler):
                                           or "Usuário")
 
                             print(f"[TikTok-EC] {author}: {msg[:50]}...", flush=True)
+                            _register_tiktok_roles(author, ui)
                             _emit_if_new(author, msg)
                         except Exception as e:
                             print(f"⚠️ on_ec_barrage erro: {e}")
@@ -1036,6 +1221,8 @@ class TikTokHandler(BaseChatHandler):
                         author = getattr(event.user, 'nickname', getattr(event.user, 'nick_name', "Usuário"))
                         avatar_html = ''
                         if user_obj:
+                            from utils.tts_engine import register_tiktok_user_roles
+                            register_tiktok_user_roles(author, {"is_follower": True}, partial=True)
                             avatar_html = await _get_avatar_b64(user_obj)
                         author_display = f"{avatar_html}{author}" if avatar_html else author
                         msg = get_translation("follow_started", self.language)
@@ -1050,6 +1237,8 @@ class TikTokHandler(BaseChatHandler):
                         author = getattr(event.user, 'nickname', getattr(event.user, 'nick_name', "Usuário"))
                         avatar_html = ''
                         if user_obj:
+                            from utils.tts_engine import register_tiktok_user_roles
+                            register_tiktok_user_roles(author, {"is_follower": True}, partial=True)
                             avatar_html = await _get_avatar_b64(user_obj)
                         author_display = f"{avatar_html}{author}" if avatar_html else author
                         msg = get_translation("share_transmitted", self.language)

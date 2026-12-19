@@ -141,9 +141,14 @@ GiftEvent (WebSocket TikTokLive) — event.streaking == False
 
 ## Segurança (SettingsManager)
 
-O `tiktok_session_id` é criptografado/descriptografado automaticamente via **Windows DPAPI** (`win32crypt`):
-- **Salvar**: texto puro → `CryptProtectData` → `"DPAPI:..."` no JSON
-- **Carregar**: detecta prefixo `DPAPI:` → `CryptUnprotectData` → texto em memória
+O `tiktok_session_id` é protegido automaticamente via **Windows DPAPI** (`win32crypt`) usando comportamento **fail-closed**:
+- **Salvar (`save_settings` → `protect_session_id`)**:
+  - Criptografa via `CryptProtectData` e persiste como `"DPAPI:<base64>"`.
+  - **Regra obrigatória**: Se `CryptProtectData` falhar ou retornar erro, a credencial **nunca** é gravada em texto puro no JSON, no `.tmp` ou no `.bak`. Preferências não sensíveis continuam sendo salvas e eventual credencial `DPAPI:` válida já existente em disco é preservada; `save_settings()` retorna `False` e sinaliza `last_credential_error = "encrypt_failed"` para que a UI informe o usuário.
+  - **Backup seguro (`.bak`)**: O backup é gerado somente **após** a gravação atômica (`.tmp` → `os.replace`) de um arquivo já validado e protegido.
+- **Carregar (`load_settings` → `unprotect_session_id`)**:
+  - Valores com prefixo `DPAPI:` são descriptografados via `CryptUnprotectData`.
+  - Valores sem o prefixo `DPAPI:` (ex.: formato legado em texto puro ou inválido) ou que falhem na descriptografia são descartados da memória (`""`) com `last_credential_error` preenchido (`"unprotected_format"` ou `"decrypt_failed"`), sem vazar o segredo em logs.
 
 ## apply_theme — Otimização de Performance
 
@@ -211,9 +216,20 @@ Win32HotkeyThread (Background Thread)
 ```
 ChatWindow / Hotkey (Ctrl+M)
     └── TTSManager (utils/tts_engine.py)
-            ├── Motor Edge (edge-tts): Vozes neurais Microsoft Azure
-            └── Motor Google (gtts): Voz alternativa Google Translate pt-BR
-            └── Player de Áudio: pygame-ce (pygame.mixer) com controle de volume
+            ├── Filtro TikTok (is_tiktok_user_allowed_for_tts)
+            │       └── Cache em memória (register_tiktok_user_roles)
+            ├── Motor Edge (edge-tts): Vozes neurais Microsoft Azure + Rate (-50% a +100%) + Pitch (-50Hz a +50Hz)
+            ├── Motor Google (gtts): Voz alternativa Google Translate pt-BR (slow=True quando rate <= -25%)
+            └── Player de Áudio: pygame-ce (pygame.mixer) com controle de volume e modo Testar Voz
 ```
+- **Velocidade, Tom e Teste Prévio**: `ConfigWindow` oferece sliders de `tts_rate` e `tts_pitch` com botões de reset (`assets/reconnect.svg`) e botão **Testar Voz** (`TTSManager.test_voice`), permitindo pré-ouvir a voz antes de salvar. No motor Google TTS, o ajuste de tom em Hz fica desabilitado por limitação da API `gTTS`.
+- **Usuários Permitidos & Especiais (TikTok)**: Configurado em `ui/tiktok_tts_users_dialog.py` (`TikTokTTSUsersDialog` + `SpecialUsersDialog`) com salvamento automático. Quando `tts_tiktok_all_users` está desligado, `TTSManager.add_message()` valida o usuário contra os grupos ativos:
+  - **Seguidores**: extraído de `is_follower`, `is_friend`, `follow_status` e `follow_info.follow_status`, além de `FollowEvent`.
+  - **Super Fãs / Assinantes**: `is_subscribe`, `subscribe_info` e badges `SUBSCRIBER`/`SUPERFAN`.
+  - **Moderadores**: `is_moderator`, `user_attr.is_admin` e badges `ADMIN`/`MODERATOR`.
+  - **Membros da equipe (`1–50`)**: `fans_club.data.level`, `fans_club_info.fans_level`, `member_level`/`member_rank` e `badge.privilege_log_extra.level` (para `scene_val == 10` / `FANS`).
+  - **Maiores doadores (`Top 1–10`)**: `top_vip_no`, badges `RANK_LIST` e ranking em tempo real de `RoomUserSeqEvent`.
+  - **Usuários especiais**: lista personalizada de `@usernames`/nomes.
+  - Eventos de comentário (`merge=False`) sobrescrevem o estado atual do usuário para refletir mudanças imediatas (ex.: deixar de seguir).
 - **Failover / Alternativa**: Se a Microsoft aplicar bloqueios ou mudanças no Edge TTS, o usuário pode selecionar o motor Google TTS diretamente na interface.
 - **Isolamento Total**: O TTS roda de forma assíncrona/em background sem travar a interface gráfica ou o processamento de mensagens.
