@@ -1,12 +1,23 @@
 import pytchat
 from .base_handler import BaseChatHandler
+import json
 import threading
 import time
 import re
 import httpx
 import collections
 import urllib.request
+from types import SimpleNamespace
 from utils.emoticons import get_emote_url
+
+
+YT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+}
 
 
 class YoutubeHandler(BaseChatHandler):
@@ -59,8 +70,14 @@ class YoutubeHandler(BaseChatHandler):
             }
             with httpx.Client(follow_redirects=True, timeout=15, headers=headers) as client:
                 r = client.get(url)
-                # O YouTube entrega o videoId no JSON embutido da página
-                # Usamos o padrão mais confiável: "videoId":"XXXXXXXXXXX"
+                # 1) Prioriza a URL canônica da live (evita pegar videoId de recomendados/trailers)
+                canon = re.search(r'<link\s+rel=["\']canonical["\']\s+href=["\']https?://(?:www\.)?youtube\.com/watch\?v=([A-Za-z0-9_\-]{11})', r.text)
+                if canon:
+                    video_id = canon.group(1)
+                    print(f"[YouTube] Live encontrada (canonical): video_id={video_id}")
+                    return video_id
+
+                # 2) Fallback: primeiro videoId no JSON embutido
                 matches = re.findall(r'"videoId"\s*:\s*"([A-Za-z0-9_\-]{11})"', r.text)
                 if matches:
                     video_id = matches[0]
@@ -78,6 +95,323 @@ class YoutubeHandler(BaseChatHandler):
             return raw
 
         return None
+
+    def _extract_yt_initial_data(self, html: str) -> dict:
+        """Extrai o JSON ytInitialData do HTML do YouTube."""
+        for marker in ("window[\"ytInitialData\"] = ", "var ytInitialData = ", "ytInitialData = "):
+            idx = html.find(marker)
+            if idx == -1:
+                continue
+            start = html.find("{", idx)
+            if start == -1:
+                continue
+            try:
+                decoder = json.JSONDecoder()
+                obj, _ = decoder.raw_decode(html, start)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+        return {}
+
+    def _find_live_chat_continuation(self, initial_data: dict) -> str:
+        """
+        Extrai o token de continuação real do chat ao vivo.
+        Prioriza o modo 'Chat ao vivo' (Live chat, sem filtro de Principais mensagens)
+        quando disponível no seletor de visualização.
+        """
+        try:
+            lc = (
+                initial_data.get("continuationContents", {}).get("liveChatContinuation")
+                or initial_data.get("contents", {})
+                .get("liveChatRenderer", {})
+            )
+            if not lc:
+                # Busca recursiva leve por liveChatRenderer / liveChatContinuation
+                stack = [initial_data]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, dict):
+                        if "liveChatContinuation" in cur:
+                            lc = cur["liveChatContinuation"]
+                            break
+                        if "liveChatRenderer" in cur:
+                            lc = cur["liveChatRenderer"]
+                            break
+                        for v in cur.values():
+                            if isinstance(v, (dict, list)):
+                                stack.append(v)
+                    elif isinstance(cur, list):
+                        for v in cur:
+                            if isinstance(v, (dict, list)):
+                                stack.append(v)
+
+            if not isinstance(lc, dict):
+                return ""
+
+            # 1) Tenta pegar a opção "Live chat" (geralmente índice 1 do sortFilterSubMenuRenderer)
+            sub_items = (
+                lc.get("header", {})
+                .get("liveChatHeaderRenderer", {})
+                .get("viewSelector", {})
+                .get("sortFilterSubMenuRenderer", {})
+                .get("subMenuItems", [])
+            )
+            if len(sub_items) >= 2:
+                live_cont = sub_items[1].get("continuation", {}).get("reloadContinuationData", {}).get("continuation")
+                if live_cont:
+                    return live_cont
+
+            # 2) Fallback: continuação padrão da página
+            for cont in lc.get("continuations", []):
+                for key in ("invalidationContinuationData", "timedContinuationData", "reloadContinuationData"):
+                    c_val = cont.get(key, {}).get("continuation")
+                    if c_val:
+                        return c_val
+        except Exception:
+            pass
+        return ""
+
+    def _setup_innertube_chat(self, video_id: str):
+        """Busca api_key, client_version e continuation token reais na página /live_chat."""
+        url = f"https://www.youtube.com/live_chat?is_popout=1&v={video_id}"
+        try:
+            with httpx.Client(follow_redirects=True, timeout=15, headers=YT_HEADERS) as client:
+                r = client.get(url)
+                html = r.text
+                api_key_m = re.search(r'"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"', html)
+                ver_m = re.search(r'"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"', html)
+                api_key = api_key_m.group(1) if api_key_m else ""
+                client_version = ver_m.group(1) if ver_m else "2.20250101.00.00"
+                initial_data = self._extract_yt_initial_data(html)
+                continuation = self._find_live_chat_continuation(initial_data)
+                if not continuation:
+                    m_cont = re.search(r'"continuation"\s*:\s*"([A-Za-z0-9_\-%=]{40,})"', html)
+                    if m_cont:
+                        continuation = m_cont.group(1)
+                if api_key and continuation:
+                    return api_key, client_version, continuation
+        except Exception as e:
+            print(f"[YouTube] Falha ao iniciar Innertube live_chat: {e}")
+        return None, None, None
+
+    def _parse_innertube_actions(self, data: dict) -> tuple[list[dict], str, float]:
+        """Extrai mensagens, próximo continuation e timeoutMs do JSON de get_live_chat."""
+        lc = data.get("continuationContents", {}).get("liveChatContinuation", {})
+        actions = lc.get("actions", []) or []
+
+        next_cont = ""
+        timeout_sec = 2.0
+        for cont in lc.get("continuations", []) or []:
+            for key in ("invalidationContinuationData", "timedContinuationData", "reloadContinuationData"):
+                block = cont.get(key)
+                if isinstance(block, dict) and block.get("continuation"):
+                    next_cont = block["continuation"]
+                    ms = block.get("timeoutMs")
+                    if ms:
+                        timeout_sec = min(max(float(ms) / 1000.0, 1.0), 5.0)
+                    break
+            if next_cont:
+                break
+
+        parsed_msgs = []
+        for act in actions:
+            item = act.get("addChatItemAction", {}).get("item", {})
+            if not isinstance(item, dict):
+                continue
+            renderer = (
+                item.get("liveChatTextMessageRenderer")
+                or item.get("liveChatPaidMessageRenderer")
+                or item.get("liveChatMembershipItemRenderer")
+            )
+            if not isinstance(renderer, dict):
+                continue
+
+            msg_id = str(renderer.get("id", "") or "")
+            if not msg_id:
+                continue
+
+            try:
+                ts_ms = int(renderer.get("timestampUsec", 0) or 0) // 1000
+            except Exception:
+                ts_ms = 0
+
+            author_name = str(
+                renderer.get("authorName", {}).get("simpleText", "") or "Usuário"
+            )
+            if author_name.startswith("@"):
+                author_name = author_name[1:]
+
+            # Badges do autor compatíveis com badge_manager.get_youtube_badges_html
+            badge_url = ""
+            is_mod = False
+            is_owner = False
+            is_verified = False
+            for b in renderer.get("authorBadges", []) or []:
+                br = b.get("liveChatAuthorBadgeRenderer", {})
+                icon_type = str(br.get("icon", {}).get("iconType", "") or "").upper()
+                tooltip = str(br.get("tooltip", "") or "").lower()
+                if icon_type == "MODERATOR" or "moderador" in tooltip or "moderator" in tooltip:
+                    is_mod = True
+                elif icon_type == "OWNER" or "owner" in tooltip or "propriet" in tooltip:
+                    is_owner = True
+                elif icon_type in ("VERIFIED", "CHECK_CIRCLE_THICK") or "verificad" in tooltip or "verified" in tooltip:
+                    is_verified = True
+                thumbs = br.get("customThumbnail", {}).get("thumbnails", []) or []
+                if thumbs and not badge_url:
+                    badge_url = str(thumbs[-1].get("url", "") or "")
+
+            runs = (
+                renderer.get("message", {}).get("runs")
+                or renderer.get("headerSubtext", {}).get("runs")
+                or []
+            )
+            msg_parts = []
+            for seg in runs:
+                if "text" in seg:
+                    msg_parts.append(seg["text"])
+                elif "emoji" in seg:
+                    em = seg["emoji"]
+                    thumbs = em.get("image", {}).get("thumbnails", []) or []
+                    em_url = str(thumbs[-1].get("url", "") or "") if thumbs else ""
+                    if em_url.startswith("//"):
+                        em_url = "https:" + em_url
+                    shortcut = ""
+                    shortcuts = em.get("shortcuts", []) or []
+                    if shortcuts:
+                        shortcut = str(shortcuts[0])
+                    if em_url:
+                        em_id = re.sub(r'[^a-zA-Z0-9]', '', str(em.get("emojiId", "") or shortcut))[:16] or str(abs(hash(em_url)) % 100000)
+                        local_url = get_emote_url(em_url, f"yt_{em_id}")
+                        if local_url:
+                            msg_parts.append(
+                                f"<img src='{local_url}' width='22' height='22' "
+                                f"style='vertical-align: middle; margin: 0 1px;'>"
+                            )
+                            continue
+                    if shortcut:
+                        msg_parts.append(shortcut)
+
+            msg_text = "".join(msg_parts).strip()
+            if not msg_text:
+                continue
+
+            parsed_msgs.append({
+                "id": msg_id,
+                "timestamp": ts_ms,
+                "author": author_name,
+                "message": msg_text,
+                "author_obj": SimpleNamespace(
+                    badgeUrl=badge_url,
+                    isChatModerator=is_mod,
+                    isChatOwner=is_owner,
+                    isVerified=is_verified,
+                ),
+            })
+
+        return parsed_msgs, next_cont, timeout_sec
+
+    def _update_viewers_once(self, video_id: str):
+        try:
+            req = urllib.request.Request(
+                f"https://www.youtube.com/watch?v={video_id}",
+                headers={'User-Agent': YT_HEADERS['User-Agent']}
+            )
+            with urllib.request.urlopen(req, timeout=5) as response:
+                html = response.read().decode('utf-8', errors='ignore')
+                vc_str = None
+                m1 = re.search(r'"viewCount":\{"runs":\[\{"text":"([\d,]+)', html)
+                if m1:
+                    vc_str = m1.group(1)
+                else:
+                    m2 = re.search(r'"videoViewCountRenderer":\{"viewCount":\{"simpleText":"([\d,]+)', html)
+                    if m2:
+                        vc_str = m2.group(1)
+                    else:
+                        m3 = re.search(r'"concurrentViewers":\{"simpleText":"([\d,]+)', html)
+                        if m3:
+                            vc_str = m3.group(1)
+                if vc_str:
+                    vc = vc_str.replace(',', '').replace('.', '')
+                    if vc.isdigit():
+                        self.stats_updated.emit(int(vc), 0, 0, 0)
+        except Exception as e:
+            print(f"[YouTube] Erro ao buscar viewers: {e}")
+
+    def _run_innertube_loop(self, video_id: str, api_key: str, client_version: str, continuation: str) -> bool:
+        """Executa o loop de leitura usando a API oficial Innertube (funciona em todos os canais)."""
+        endpoint = f"https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key={api_key}"
+        last_backlog_ts = 0
+        last_viewers_update = 0
+        first_fetch = True
+
+        with httpx.Client(follow_redirects=True, timeout=15, headers=YT_HEADERS) as client:
+            while continuation and self.is_running:
+                payload = {
+                    "context": {
+                        "client": {
+                            "clientName": "WEB",
+                            "clientVersion": client_version,
+                        }
+                    },
+                    "continuation": continuation,
+                }
+                resp = client.post(endpoint, json=payload)
+                if resp.status_code != 200:
+                    print(f"[YouTube] Innertube HTTP {resp.status_code}")
+                    return not first_fetch
+
+                data = resp.json()
+                msgs, next_cont, timeout_sec = self._parse_innertube_actions(data)
+
+                if first_fetch:
+                    first_fetch = False
+                    for m in msgs:
+                        self.seen_message_ids.append(m["id"])
+                        if m["timestamp"] > last_backlog_ts:
+                            last_backlog_ts = m["timestamp"]
+                    print(f"[YouTube] Innertube conectado! Backlog descartado: {len(msgs)} msgs")
+                    self.status_changed.emit(True)
+                    self.message_received.emit(
+                        "Sistema (YouTube)",
+                        f"✅ Conectado ao chat do YouTube: {self.username}",
+                        "system"
+                    )
+                else:
+                    for m in msgs:
+                        if m["id"] in self.seen_message_ids:
+                            continue
+                        if last_backlog_ts > 0 and m["timestamp"] < last_backlog_ts:
+                            self.seen_message_ids.append(m["id"])
+                            continue
+                        self.seen_message_ids.append(m["id"])
+
+                        badge_str = ''
+                        try:
+                            from utils.badge_manager import badge_manager
+                            badge_str = badge_manager.get_youtube_badges_html(m["author_obj"])
+                        except Exception:
+                            pass
+                        author_display = f"{badge_str} {m['author']}".strip() if badge_str else m["author"]
+                        self.message_received.emit(author_display, m["message"], "youtube")
+
+                now = time.time()
+                if now - last_viewers_update > 15:
+                    last_viewers_update = now
+                    self._update_viewers_once(video_id)
+
+                if not next_cont:
+                    break
+                continuation = next_cont
+
+                # Sleep interrompível
+                steps = max(1, int(timeout_sec / 0.25))
+                for _ in range(steps):
+                    if not self.is_running:
+                        break
+                    time.sleep(0.25)
+
+        return True
 
     def _run_listener(self):
         retry_count = 0
@@ -109,6 +443,16 @@ class YoutubeHandler(BaseChatHandler):
 
                 print(f"[YouTube] Conectando ao video_id: {video_id}")
 
+                # Motor principal: Innertube get_live_chat com token real da página (funciona em 100% dos canais)
+                api_key, client_ver, live_cont = self._setup_innertube_chat(video_id)
+                if api_key and live_cont:
+                    retry_count = 0
+                    self._run_innertube_loop(video_id, api_key, client_ver, live_cont)
+                    if not self.is_running:
+                        break
+                    # Se saiu do loop enquanto ainda está rodando, segue para reconexão
+                    raise RuntimeError("Conexão com chat do YouTube encerrada")
+
                 self.chat = pytchat.create(
                     video_id=video_id,
                     interruptable=False
@@ -127,15 +471,17 @@ class YoutubeHandler(BaseChatHandler):
                         time.sleep(1)
                     continue
 
-                # 🔥 FASE 1 — SYNC (Camada 1: Seed e descarte do backlog)
-                # Marcamos o timestamp do momento de conexão
-                sync_start_ms = int(time.time() * 1000)
-
-                # Descartamos silenciosamente o primeiro batch (histórico/backlog)
+                # 🔥 FASE 1 — SYNC (Seed e descarte do backlog usando o próprio relógio do YouTube)
+                last_backlog_ts = 0
                 try:
                     initial_data = self.chat.get()
+                    if not initial_data.items:
+                        time.sleep(0.35)
+                        initial_data = self.chat.get()
                     for c in initial_data.items:
                         self.seen_message_ids.append(c.id)
+                        if getattr(c, 'timestamp', 0) > last_backlog_ts:
+                            last_backlog_ts = c.timestamp
                     print(f"[YouTube] Backlog descartado: {len(initial_data.items)} msgs")
                 except Exception:
                     pass
@@ -151,17 +497,17 @@ class YoutubeHandler(BaseChatHandler):
                 
                 last_viewers_update = 0
 
-                # 🔥 FASE 2 — TEMPO REAL (Camadas 2 e 3)
+                # 🔥 FASE 2 — TEMPO REAL
                 while self.chat.is_alive() and self.is_running:
                     data = self.chat.get()
 
                     for c in data.items:
-                        # Camada 2: Dedup por ID
+                        # Dedup por ID
                         if c.id in self.seen_message_ids:
                             continue
 
-                        # Camada 3: Filtro de timestamp — só passa o que chegou após a conexão
-                        if c.timestamp < sync_start_ms:
+                        # Ignora apenas mensagens estritamente mais antigas que o último item do backlog do servidor
+                        if last_backlog_ts > 0 and getattr(c, 'timestamp', 0) < last_backlog_ts:
                             self.seen_message_ids.append(c.id)
                             continue
 
